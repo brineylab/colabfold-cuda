@@ -97,9 +97,14 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; size_t ws; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
-  static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int>, Plan> plans;
+  static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int, int>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
-  auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct);
+#if defined(SM89_FP8_FASTACC) && SM89_FP8_FASTACC
+  const int8_t fastAcc = (ccOf() == 89 && approxAllowed(2)) ? 1 : 0;
+#else
+  const int8_t fastAcc = 0;
+#endif
+  auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct, (int)fastAcc);
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan pl{};
@@ -107,6 +112,7 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+    if (fastAcc) CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fastAcc, sizeof(fastAcc)));
     auto layout = [&](cudaDataType t, int rows, int cols, int ld, long long stride) {
       cublasLtMatrixLayout_t l; CB(cublasLtMatrixLayoutCreate(&l, t, rows, cols, ld));
       CB(cublasLtMatrixLayoutSetAttribute(l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
@@ -116,15 +122,46 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     pl.la = layout(CUDA_R_8F_E4M3, k, m, lda, sA); pl.lb = layout(CUDA_R_8F_E4M3, k, n, ldb, sB);
     pl.lc = layout(ct, m, n, ldc, sC);
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
-    cublasLtMatmulHeuristicResult_t res[4]; int got = 0;
-    for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {      // (no workspace where one suffices: a CUDA graph captures it as it is)
-      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
-        pl.algo = res[0].algo; pl.ws = res[0].workspaceSize; break;
+    cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+    size_t wsCap = (size_t)32 << 20;
+    bool timed = false;
+#if defined(SM89_TRICONT_LT) && SM89_TRICONT_LT
+    if (ccOf() == 89 && approxAllowed(2)) {
+      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+      cudaStreamIsCapturing(STREAM, &cap);
+      if (cap == cudaStreamCaptureStatusNone && beta == 0.f) {
+        CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsCap, sizeof(wsCap)));
+        if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 16, res, &got) == CUBLAS_STATUS_SUCCESS && got > 0) {
+          void* tmpWs = scratch<unsigned char>("tri.fp8ws", wsCap);
+          float bestMs = 1e9f; int bestIdx = -1;
+          cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+          int limit = got < 8 ? got : 8;
+          for (int i = 0; i < limit; ++i) {
+            if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
+            if (cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.lc, &res[i].algo, tmpWs, res[i].workspaceSize, STREAM) != CUBLAS_STATUS_SUCCESS) continue;
+            CK(cudaEventRecord(e0, STREAM));
+            cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.lc, &res[i].algo, tmpWs, res[i].workspaceSize, STREAM);
+            CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
+            float ms = 0.f; CK(cudaEventElapsedTime(&ms, e0, e1));
+            if (ms < bestMs) { bestMs = ms; bestIdx = i; }
+          }
+          CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+          if (bestIdx >= 0) { pl.algo = res[bestIdx].algo; pl.ws = res[bestIdx].workspaceSize; timed = true; }
+        }
+      }
+    }
+#endif
+    if (!timed) {
+      got = 0;
+      for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {      // (no workspace where one suffices: a CUDA graph captures it as it is)
+        CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+        if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
+          pl.algo = res[0].algo; pl.ws = res[0].workspaceSize; break;
+        }
       }
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (!got) { fprintf(stderr, "no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1); }
+    if (!got && !timed) { fprintf(stderr, "no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1); }
     it = plans.emplace(key, pl).first;
   }
   const Plan& pl = it->second;
@@ -141,6 +178,63 @@ inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, 
 inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const __nv_bfloat16* a,
                             const __nv_bfloat16* b, __nv_bfloat16* p, bool planAll = false) {
   const float zero = 0.f;
+#if defined(SM89_TRICONT_LT) && SM89_TRICONT_LT
+  if (ccOf() == 89 && approxAllowed(2) && np >= 192) {
+    struct Plan89 { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; size_t ws; bool ok; };
+    static LF_TLS cublasLtHandle_t lt89 = nullptr;
+    static LF_TLS std::map<std::tuple<int, bool, int, size_t>, Plan89> plans89;
+    if (!lt89) CB(cublasLtCreate(&lt89));
+    auto it = plans89.find({np, outgoing, C, cs});
+    if (it == plans89.end()) {
+      Plan89 pl{};
+      CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+      cublasOperation_t ta = outgoing ? CUBLAS_OP_T : CUBLAS_OP_N, tb = outgoing ? CUBLAS_OP_N : CUBLAS_OP_T;
+      CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+      CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+      CB(cublasLtMatrixLayoutCreate(&pl.l, CUDA_R_16BF, np, np, np));
+      int batch = C; long long stride = (long long)cs;
+      CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+      CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
+      cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+      size_t wsCap = (size_t)32 << 20;
+      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsCap, sizeof(wsCap)));
+      cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+      CB(cublasLtMatmulAlgoGetHeuristic(lt89, pl.op, pl.l, pl.l, pl.l, pl.l, pref, 16, res, &got));
+      CB(cublasLtMatmulPreferenceDestroy(pref));
+      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+      cudaStreamIsCapturing(STREAM, &cap);
+      if (got > 0 && cap == cudaStreamCaptureStatusNone) {
+        void* tmpWs = scratch<unsigned char>("tri.bf16ws", wsCap);
+        float bestMs = 1e9f; int bestIdx = -1;
+        cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        int limit = got < 12 ? got : 12;
+        const __nv_bfloat16 *A = outgoing ? b : a, *B = outgoing ? a : b;
+        for (int i = 0; i < limit; ++i) {
+          if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
+          if (cublasLtMatmul(lt89, pl.op, &alpha, A, pl.l, B, pl.l, &zero, p, pl.l, p, pl.l, &res[i].algo, tmpWs, res[i].workspaceSize, STREAM) != CUBLAS_STATUS_SUCCESS) continue;
+          CK(cudaEventRecord(e0, STREAM));
+          cublasLtMatmul(lt89, pl.op, &alpha, A, pl.l, B, pl.l, &zero, p, pl.l, p, pl.l, &res[i].algo, tmpWs, res[i].workspaceSize, STREAM);
+          CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
+          float ms = 0.f; CK(cudaEventElapsedTime(&ms, e0, e1));
+          if (ms < bestMs) { bestMs = ms; bestIdx = i; }
+        }
+        CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+        if (bestIdx >= 0) { pl.algo = res[bestIdx].algo; pl.ws = res[bestIdx].workspaceSize; pl.ok = true; }
+      } else if (got > 0) {
+        for (int i = 0; i < got && !pl.ok; ++i)
+          if (res[i].state == CUBLAS_STATUS_SUCCESS) { pl.algo = res[i].algo; pl.ws = res[i].workspaceSize; pl.ok = true; }
+      }
+      it = plans89.emplace(std::make_tuple(np, outgoing, C, cs), pl).first;
+    }
+    if (it->second.ok) {
+      const Plan89& pl = it->second;
+      void* ws = pl.ws ? scratch<unsigned char>("tri.bf16ws", pl.ws) : nullptr;
+      CB(cublasLtMatmul(lt89, pl.op, &alpha, outgoing ? b : a, pl.l, outgoing ? a : b, pl.l, &zero, p, pl.l, p, pl.l,
+                        &pl.algo, ws, pl.ws, STREAM));
+      return;
+    }
+  }
+#endif
   const bool window = np >= 200 && np <= 352;
   if (window || (planAll && (double)np * np * np < oneChannelFrom())) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };
@@ -184,6 +278,15 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
   }
   if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, b, np, cs, a, np, cs, p, np, cs, C);
   else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C);
+}
+inline void triContractF16(bool outgoing, int np, size_t cs, int C, float alpha, const half* a,
+                           const half* b, half* p) {
+  const __half alphaH = __float2half(alpha), zeroH = __float2half(0.f);
+  cublasOperation_t ta = outgoing ? CUBLAS_OP_T : CUBLAS_OP_N, tb = outgoing ? CUBLAS_OP_N : CUBLAS_OP_T;
+  const half* A = outgoing ? b : a;
+  const half* B = outgoing ? a : b;
+  CB(cublasGemmStridedBatchedEx(H, ta, tb, np, np, np, &alphaH, A, CUDA_R_16F, np, cs, B, CUDA_R_16F, np, cs,
+                                &zeroH, p, CUDA_R_16F, np, cs, C, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
 
 

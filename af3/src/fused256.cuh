@@ -1177,29 +1177,31 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
         // ...or a bf16 product (AF2's streaming triangle on an A100, as AF3's: its narrow path's product is bf16 too) - the
         // bf16 tile at 16-column stages, the bias in the same epilogue
         // (T2: AF2's e4m3 gate on an FP8 card - fp8pair.cu's triIn8K writes it - decoded as the half one is)
-        constexpr size_t smem = triangleOutSmem<C, WARPS, __nv_bfloat16, 16, TP>();
+        using TT_ = std::conditional_t<std::is_same_v<TP, half>, half, __nv_bfloat16>;
+        constexpr size_t smem = triangleOutSmem<C, WARPS, TT_, 16, TP>();
         constexpr bool vec = sizeof(TP) == 2;
         constexpr int MB = WARPS == 4 ? 4 : 1;                       // (the kernel's own default at NC 16, C <= 128)
         size_t rows = rm.J ? rm.size : vec ? (size_t)Lp * Lp : P;
         WITH_PAIR_T(
           static LF_TLS bool attr = false;
-          if (!attr) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, 16, TP, true, PT, MB, T2>), (int)smem); attr = true; }
-          triangleOutK<C, WARPS, __nv_bfloat16, 16, TP, true, PT, MB, T2><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
+          if (!attr) { smemAttr((triangleOutK<C, WARPS, TT_, 16, TP, true, PT, MB, T2>), (int)smem); attr = true; }
+          triangleOutK<C, WARPS, TT_, 16, TP, true, PT, MB, T2><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
             prod, sc, of, wt, t2, pair, L, Lp, ob, rm));
       }
       return;
     }
   }
   {
-    constexpr size_t smem = triangleOutSmem<C, WARPS, __nv_bfloat16, NCO, TP>();
+    using TT_ = std::conditional_t<std::is_same_v<TP, half>, half, __nv_bfloat16>;
+    constexpr size_t smem = triangleOutSmem<C, WARPS, TT_, NCO, TP>();
     constexpr bool vec = sizeof(TP) == 2;                       // the padded rows (triangleOutK's VEC)
     constexpr int MB = NCO != 16 ? (C == 256 && WARPS == 4 ? 2 : 1) : (C <= 128 && WARPS == 4) ? 4 : (C == 256 && WARPS == 4) ? 3 : 1;   // (the kernel's own default at NC 16)
     const half* wtG = NCO == 16 ? wt : triangleOutTiles(Wout, C, NCO);
     size_t rows = rm.J ? rm.size : vec ? (size_t)Lp * Lp : P;
     WITH_PAIR_T(
       static LF_TLS bool attr = false;
-      if (!attr) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, NCO, TP, false, PT, MB, T2>), (int)smem); attr = true; }
-      triangleOutK<C, WARPS, __nv_bfloat16, NCO, TP, false, PT, MB, T2><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wtG, t2, pair, L, Lp, nullptr, rm));
+      if (!attr) { smemAttr((triangleOutK<C, WARPS, TT_, NCO, TP, false, PT, MB, T2>), (int)smem); attr = true; }
+      triangleOutK<C, WARPS, TT_, NCO, TP, false, PT, MB, T2><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wtG, t2, pair, L, Lp, nullptr, rm));
   }
 }
 

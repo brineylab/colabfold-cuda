@@ -1017,7 +1017,11 @@ template <int D, int WARPS, int BK, int MT = 2, int RR = 1> __host__ __device__ 
 // OT: the output's type - f16, or bf16 (af2's bf16 MSA, whose output projection then reads bf16)
 // A16: the f16 P V accumulators (LF_ACC16's, a form's own choice: AF3's pair attention takes them below ~1,800 tokens)
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
+#if defined(SM89_FLASH_A16) && SM89_FLASH_A16 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+__global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D == 8 && BK <= 64) ? 4 : (!ONE && WARPS * RR == 4 && WARPS * MT <= 4 && (BK <= 48 || (BK == 64 && D <= 32)) && (D <= 32 || (D == 64 && MT == 1))) ? 2 : 1) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
+#else
 __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D == 8 && BK <= 64) ? 4 : (A16 && !ONE && WARPS * RR == 4 && D == 32 && BK == 48 && MT == 2) ? 4 : (!ONE && WARPS * RR == 4 && WARPS * MT <= 4 && (BK <= 48 || (BK == 64 && D <= 32)) && (D <= 32 || (D == 64 && MT == 1))) ? 3 : 1) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
+#endif
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
     size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
   // strides in elements: a grid row's qkvg, a position's within it, and the output's - the dense layout is
@@ -1208,7 +1212,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       }
     }
   }
+#if defined(SM89_FLASH_A16) && SM89_FLASH_A16
+  constexpr bool ACC16 = A16 && (D == 32 || D == 48) && !ONE;
+#else
   constexpr bool ACC16 = A16 && D == 32 && !ONE;
+#endif
   using OA = std::conditional_t<ACC16, uint32_t, float>;
   OA o[MT][D / 8][ACC16 ? 2 : 4] = {};
   float mx[MT][2], lsum0[MT] = {}, lsum2[MT] = {};
@@ -1582,6 +1590,9 @@ inline bool flash2RWideKeys() {
 #define LF_FA2_A16 1
 #endif
 inline bool flash2RA16() {
+#if defined(SM89_FLASH_A16) && SM89_FLASH_A16
+  if (ccOf() == 89 && approxAllowed(2)) return true;
+#endif
   static const bool on = [] {
     int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
@@ -1688,10 +1699,50 @@ __global__ void __launch_bounds__(256) fp8VtK(const uint8_t* __restrict__ V8, ui
     *reinterpret_cast<uint4*>(Vt8 + (r * W + hd) * (size_t)NK + k0 + p0) = make_uint4(w[0], w[1], w[2], w[3]);
   }
 }
-template <int WARPS, int BK, int MT, int RR, bool SPEC = false>
+// Fused conversion from qkvg [rows, n, 4*W] (half) to K8 [rows, n, W] (e4m3) and pre-transposed/permuted
+// Vt8 [rows, W, NK] (e4m3) in a single pass, for wide pair-track gridAttention (C >= 256, D = 32) on sm_89+.
+__global__ void __launch_bounds__(256) qkvgToKv8Vt8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8,
+    uint8_t* __restrict__ Vt8, int n, int NK, int W) {
+#if LF_FP8_DEVICE
+  constexpr int LD = 65;
+  extern __shared__ __align__(16) unsigned char vs[];             // [W][LD]
+  const size_t r = blockIdx.y; const int k0 = blockIdx.x * 64, W8 = W / 8;
+  for (int u = threadIdx.x; u < 64 * W8; u += 256) {
+    int lk = u / W8, c = (u % W8) * 8, pos = k0 + lk;
+    uint2 v8 = make_uint2(0, 0);
+    if (pos < n) {
+      const half* rowp = qkvg + (r * n + pos) * (size_t)(4 * W);
+      const uint4 kh = *reinterpret_cast<const uint4*>(rowp + W + c);
+      const uint2 k8 = make_uint2(e4m3x2(kh.x) | (e4m3x2(kh.y) << 16), e4m3x2(kh.z) | (e4m3x2(kh.w) << 16));
+      *reinterpret_cast<uint2*>(K8 + (r * n + pos) * (size_t)W + c) = k8;
+      const uint4 vh = *reinterpret_cast<const uint4*>(rowp + 2 * W + c);
+      v8 = make_uint2(e4m3x2(vh.x) | (e4m3x2(vh.y) << 16), e4m3x2(vh.z) | (e4m3x2(vh.w) << 16));
+    }
+    int g = lk & 31, p = (lk & 32) + (g & 16) + ((g & 15) < 8 ? ((g & 7) >> 1) * 4 + (g & 1) : ((g & 7) >> 1) * 4 + 2 + (g & 1));
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&v8);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) vs[(c + i) * LD + p] = b[i];
+  }
+  __syncthreads();
+  for (int u = threadIdx.x; u < W * 4; u += 256) {
+    int hd = u >> 2, p0 = (u & 3) * 16;
+    uint32_t w[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      uint32_t x = 0;
+#pragma unroll
+      for (int b = 0; b < 4; ++b) x |= (uint32_t)vs[hd * LD + p0 + q * 4 + b] << (8 * b);
+      w[q] = x;
+    }
+    *reinterpret_cast<uint4*>(Vt8 + (r * W + hd) * (size_t)NK + k0 + p0) = make_uint4(w[0], w[1], w[2], w[3]);
+  }
+#endif
+}
+template <int WARPS, int BK, int MT, int RR, bool SPEC = false, class OT = half, bool PV16 = false>
 __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
-    const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
-    int heads, size_t rows, float scale, const float* __restrict__ qBias, int sw) {
+    const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, OT* __restrict__ out, int n, int NK,
+    int heads, size_t rows, float scale, const float* __restrict__ qBias, int sw,
+    size_t outRowStride = 0, size_t outPosStride = 0) {
 #if LF_FP8_DEVICE
   constexpr int D = 32, BQ = 16 * MT * WARPS, NT = WARPS * RR * 32, NTR = WARPS * 32, LDB = BK + 8;
   constexpr int KROW = D, VROW = BK;                                  // bytes: a key's row, a dim's row of the tile
@@ -1758,7 +1809,10 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
     int i0 = q0 + warp * 16 * MT + mt * 16 + g, i1 = i0 + 8;
     qa[mt][0] = q4(i0, 4 * tig); qa[mt][1] = q4(i1, 4 * tig); qa[mt][2] = q4(i0, 16 + 4 * tig); qa[mt][3] = q4(i1, 16 + 4 * tig);
   }
-  float o[MT][D / 8][4] = {}, lsum[MT][4] = {};
+  using OA8 = std::conditional_t<PV16, uint32_t, float>;
+  OA8 o[MT][D / 8][PV16 ? 2 : 4] = {};
+  float lsum[MT][4] = {};
+  constexpr float P_SHIFT = PV16 ? 4.f : 8.f;
   float mx[MT][2];
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) mx[mt][0] = mx[mt][1] = -INFINITY;
@@ -1812,7 +1866,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
       full = __any_sync(~0u, over);
       if (!full) {
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) { hn[mt][0] = __float2half2_rn(mx[mt][0] - 8.f); hn[mt][1] = __float2half2_rn(mx[mt][1] - 8.f); }
+        for (int mt = 0; mt < MT; ++mt) { hn[mt][0] = __float2half2_rn(mx[mt][0] - P_SHIFT); hn[mt][1] = __float2half2_rn(mx[mt][1] - P_SHIFT); }
       }
     }
     if (full) {
@@ -1827,10 +1881,16 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
         float n0 = __half2float(__float2half(fmaxf(mx[mt][0], t0))), n1 = __half2float(__float2half(fmaxf(mx[mt][1], t1)));
         float c0 = exp2f(mx[mt][0] - n0), c1 = exp2f(mx[mt][1] - n1);
         mx[mt][0] = n0; mx[mt][1] = n1;
+        if constexpr (PV16) {
+          const __half2 h0 = __float2half2_rn(c0), h1 = __float2half2_rn(c1);
   #pragma unroll
-        for (int et = 0; et < D / 8; ++et) { o[mt][et][0] *= c0; o[mt][et][1] *= c0; o[mt][et][2] *= c1; o[mt][et][3] *= c1; }
+          for (int et = 0; et < D / 8; ++et) { o[mt][et][0] = asU32(__hmul2(asH2(o[mt][et][0]), h0)); o[mt][et][1] = asU32(__hmul2(asH2(o[mt][et][1]), h1)); }
+        } else {
+  #pragma unroll
+          for (int et = 0; et < D / 8; ++et) { o[mt][et][0] *= c0; o[mt][et][1] *= c0; o[mt][et][2] *= c1; o[mt][et][3] *= c1; }
+        }
         lsum[mt][0] *= c0; lsum[mt][1] *= c0; lsum[mt][2] *= c1; lsum[mt][3] *= c1;
-        hn[mt][0] = __float2half2_rn(n0 - 8.f); hn[mt][1] = __float2half2_rn(n1 - 8.f);
+        hn[mt][0] = __float2half2_rn(n0 - P_SHIFT); hn[mt][1] = __float2half2_rn(n1 - P_SHIFT);
       }
     }
     // O += P V, 32 keys an MMA
@@ -1855,11 +1915,16 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
         int qm = lane >> 3, dim = et * 8 + (qm >> 1) * 8 + (lane & 7);
         ldsm4(vb, Vs + vOff(dim, t * 2 + (qm & 1)));
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) { mma8f(o[mt][et], pa[mt], vb[0], vb[1]); mma8f(o[mt][et + 1], pa[mt], vb[2], vb[3]); }
+        for (int mt = 0; mt < MT; ++mt) {
+          if constexpr (PV16) { mma8h(o[mt][et], pa[mt], vb[0], vb[1]); mma8h(o[mt][et + 1], pa[mt], vb[2], vb[3]); }
+          else { mma8f(o[mt][et], pa[mt], vb[0], vb[1]); mma8f(o[mt][et + 1], pa[mt], vb[2], vb[3]); }
+        }
       }
     }
     __syncthreads();
   }
+  const size_t oRS = outPosStride ? outRowStride : (size_t)n * W;
+  const size_t oPS = outPosStride ? outPosStride : (size_t)W;
   // out = O / l * sigmoid(gate)
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
@@ -1868,15 +1933,23 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       int e = et * 8 + tig * 2;
+      float o0, o1, o2, o3;
+      if constexpr (PV16) {
+        float2 f0 = __half22float2(asH2(o[mt][et][0])), f1 = __half22float2(asH2(o[mt][et][1]));
+        o0 = f0.x; o1 = f0.y; o2 = f1.x; o3 = f1.y;
+      } else { o0 = o[mt][et][0]; o1 = o[mt][et][1]; o2 = o[mt][et][2]; o3 = o[mt][et][3]; }
+      auto st2 = [&](OT* dst, float v0, float v1) {
+        if constexpr (std::is_same_v<OT, half>) *reinterpret_cast<half2*>(dst) = __floats2half2_rn(v0, v1);
+        else if constexpr (std::is_same_v<OT, __nv_fp8_e4m3>) *reinterpret_cast<unsigned short*>(dst) = (unsigned short)__nv_cvt_float2_to_fp8x2(make_float2(v0, v1), __NV_SATFINITE, __NV_E4M3);
+        else *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(v0, v1);
+      };
       if (live && i0 < n) {
         float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i0 * (4 * W) + 3 * W + e));
-        *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) =
-          __floats2half2_rn(o[mt][et][0] / l0 / (1.f + __expf(-a.x)), o[mt][et][1] / l0 / (1.f + __expf(-a.y)));
+        st2(out + rl * oRS + (size_t)i0 * oPS + h * D + e, o0 / l0 / (1.f + __expf(-a.x)), o1 / l0 / (1.f + __expf(-a.y)));
       }
       if (live && i1 < n) {
         float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i1 * (4 * W) + 3 * W + e));
-        *reinterpret_cast<half2*>(out + (rl * n + i1) * (size_t)W + h * D + e) =
-          __floats2half2_rn(o[mt][et][2] / l1 / (1.f + __expf(-a.x)), o[mt][et][3] / l1 / (1.f + __expf(-a.y)));
+        st2(out + rl * oRS + (size_t)i1 * oPS + h * D + e, o2 / l1 / (1.f + __expf(-a.x)), o3 / l1 / (1.f + __expf(-a.y)));
       }
     }
   }
@@ -1933,6 +2006,33 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   }
   if (!attr) { smemAttr((flash8<WARPS, BK, MT, RR>), bytes); attr = true; }
   flash8<WARPS, BK, MT, RR><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+}
+template <class OT, bool PV16 = false>
+inline void flash8RunDirect(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows,
+                            float scale, bool trOut = false, const float* qBias = nullptr) {
+  constexpr int WARPS = 4, BK = 64, MT = 1, RR = 3, BQ = 16 * MT * WARPS;
+  const int W = heads * 32, NK = (n + 63) / 64 * 64;
+  uint8_t* K8 = scratch<uint8_t>("grid.k8w", rows * (size_t)n * W);
+  uint8_t* Vt8 = scratch<uint8_t>("grid.vt8w", rows * (size_t)W * NK);
+  static LF_TLS int kvAttr = 0;
+  if (65 * W > kvAttr) { smemAttr(qkvgToKv8Vt8K, 65 * W); kvAttr = 65 * W; }
+  qkvgToKv8Vt8K<<<dim3(NK / 64, (unsigned)rows), 256, 65 * W, STREAM>>>(qkvg, K8, Vt8, n, NK, W);
+  const int bytes = 2 * (RR * (BK * 32 + 32 * BK) + BQ * (BK + 8) * 2);
+  dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
+  const int sw = n >= 3500 ? 4 : 0;
+  const size_t oRS = trOut ? (size_t)W : (size_t)n * W;
+  const size_t oPS = trOut ? (size_t)n * W : (size_t)W;
+  if (n >= 1024) {
+    static LF_TLS bool attrS = false;
+    if (!attrS) { smemAttr((flash8<WARPS, BK, MT, RR, true, OT, PV16>), bytes); attrS = true; }
+    flash8<WARPS, BK, MT, RR, true, OT, PV16><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(
+      qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, oRS, oPS);
+  } else {
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttr((flash8<WARPS, BK, MT, RR, false, OT, PV16>), bytes); attr = true; }
+    flash8<WARPS, BK, MT, RR, false, OT, PV16><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(
+      qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, oRS, oPS);
+  }
 }
 // the register-staged form (see flashGridHalf's REG) where the device has no cp.async - before Ampere, a T4
 inline bool flashRegStaged() { return ccMajor() < 8; }
@@ -2015,6 +2115,13 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   // (64-key tiles: their own shared memory checked - 66 KB double-buffered at 4 warps, past a 64 KB device)
   const int stages = flashRegStaged() ? 1 : 2;
   if constexpr (D == 48) {
+#if defined(SM89_FLASH_A16) && SM89_FLASH_A16
+    if (ccOf() == 89 && approxAllowed(2) && n >= 256 && !mask && !FLASH_QHI && r0 == 0 && !tr && !flashRegStaged() && warps == 4 &&
+        fitsSmem(2 * fa2Stage<48, 4, 48, 2, 1>())) {
+      flashGrid2RRun<48, 4, 48, 2, 1, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+      return;
+    }
+#endif
     // from ~1,300 tokens the denoiser's 48-wide heads through flashGrid2R's arithmetic (f16 scores seeded from the bias, the
     // speculative softmax, two query tiles a warp - the Hopper token attention's (tok90) ideas on mma.sync): boltz2, five
     // samples, the token attention's 4,800 calls 1,542 -> 1,477 ms at 1,348 tokens, 1,823 -> 1,656 at 1,490, 2,139 -> 1,952

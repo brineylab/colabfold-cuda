@@ -1,0 +1,78 @@
+// Dedicated sm_89 (Ada Lovelace / L40S) high-throughput tensor-core kernels (sm89_opt.cu).
+// Compiled in its own translation unit for fast parallel builds and clean register allocation.
+// Strictly gated behind ccOf() == 89 && approxAllowed(2) at call sites.
+#pragma once
+#include <cstdint>
+#include <cstddef>
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+
+namespace sm89 {
+
+using F8 = __nv_fp8_e4m3;
+
+// Safe activation scale for LN'd rows into mma8h (e4m3 x e4m3 -> f16):
+// RMS ~ 2.0 stays well above e4m3 normal min (0.0156) while keeping f16 accumulators far below 65504.
+constexpr float XN_SCALE = 2.f;
+
+// Weight packing & quantization helpers (cached once per weight on device).
+void absMaxHalf(const half* w, size_t n, unsigned* devMax, cudaStream_t stream);
+void packWeight8_128x64(const half* W, F8* out, int K, int N, float wScale, cudaStream_t stream);
+void packTransUp8(const half* W1, F8* out, int C, int I, float wScale, cudaStream_t stream);
+void packTransUpH16(const half* W1, half* out, int C, int I, cudaStream_t stream);
+void packWeightH16_128x32(const half* W, half* out, int K, int N, cudaStream_t stream);
+void packTriIn8(const half* Wp, const half* Wg, const half* Wl, F8* out, int C, float wScale, cudaStream_t stream);
+void packTriInH16(const half* Wp, const half* Wg, const half* Wl, half* out, int C, cudaStream_t stream);
+void packTriOut8(const half* Wout, F8* out, int C, float wScale, cudaStream_t stream);
+void packTriOutH16(const half* Wout, half* out, int C, cudaStream_t stream);
+
+// ---- Pair Transition (C = 384) ----
+void launchLnRows8_384(bool pairBf16, const float* pair, F8* xn8, size_t rows,
+                       const float* sc, const float* of, cudaStream_t stream);
+void launchTransUp8_384(const F8* xn8, const F8* W1p, F8* gated8, size_t rows, int I,
+                        float alpha, float gScale, cudaStream_t stream);
+void launchGemmAddPair8(bool pairBf16, const F8* X8, const F8* Wp, float* pair,
+                        size_t rows, int K, int C, float alpha, cudaStream_t stream);
+
+void launchTransUpH16_384(const half* xn, const half* W1p, half* gated, size_t rows, int I, cudaStream_t stream);
+void launchGemmAddPairH16(bool pairBf16, const half* X, const half* Wp, float* pair,
+                          size_t rows, int K, int C, cudaStream_t stream);
+
+// ---- Triangle Input (C = 384) ----
+void launchLnPlane8_384(bool pairBf16, bool tr, const float* pair, F8* X8, int n, int np,
+                        const float* sc, const float* of, cudaStream_t stream);
+void launchTriInGemm8_384(bool tr, bool t2e4m3, const F8* X8, const float* mask, const F8* Wp,
+                          F8* a8, F8* b8, void* t2, int n, int np, size_t cs,
+                          float alpha, cudaStream_t stream);
+void launchTriInGemmH16_384(bool tr, const half* X, const float* mask, const half* Wp,
+                            __nv_bfloat16* a, __nv_bfloat16* b, half* t2, int n, int np, size_t cs,
+                            cudaStream_t stream);
+
+// ---- Fused Triangle Output (C = 384, WARPS = 4, 2 blocks/SM, 0 spills) ----
+void launchTriOut8_384(bool pairBf16, bool prodBf16, bool t2e4m3,
+                       const void* prod, const float* cnScale, const float* cnOffset,
+                       const F8* Wp, const void* t2, float* pair,
+                       int n, int np, float alpha, cudaStream_t stream);
+void launchTriOutH16_384(bool pairBf16, bool prodBf16,
+                         const void* prod, const float* cnScale, const float* cnOffset,
+                         const half* Wp, const half* t2, float* pair,
+                         int n, int np, cudaStream_t stream);
+
+// ---- Grid Attention 8-bit Fused Pipeline (C = 384, heads = 12, D = 32, Wd = 384) ----
+// 1) LN(pair) -> norm8 [n*n, 384] e4m3 (transposed when ntr > 0) + bias [heads, n, stride] half (* LOG2E)
+void launchLnNormHeads8_384(bool pairBf16, const float* pair, const float* sc, const float* of,
+                            const half* WbPad16, F8* norm8, half* bias,
+                            int n, int heads, int stride, bool trNorm, bool swapBias, cudaStream_t stream);
+// 2) QKVGate GEMM (625 TFLOPS, 2-stage occ=3): norm8 -> Q8 (pre-scaled!), K8, Vt8 (permuted+transposed!), G8
+void launchGridQkvg8_384(const F8* norm8, const F8* Wqkvg8, F8* Q8, F8* K8, F8* Vt8, F8* G8,
+                         int n, int NK, size_t rows, float alpha, float qScaleLog2e, cudaStream_t stream);
+// 3) Flash8 reading pre-scaled Q8, K8, Vt8, G8 (<= 80 regs -> 2 blocks/SM, mma8f PV 723 TFLOPS, zero NaN)
+void launchFlash8PreQ(const F8* Q8, const F8* K8, const F8* Vt8, const F8* G8, const half* bias, int biasStride,
+                      F8* out8, int n, int NK, int heads, size_t rows, bool trOut, int rrMode, cudaStream_t stream);
+
+// ---- Grid Attention 16-bit QKVGate GEMM (C = 384, Wd = 384, 310 TFLOPS) ----
+void launchGridQkvgH16_384(const half* act, const half* WqkvgH16, half* qkvgOut, size_t rows, cudaStream_t stream);
+
+}  // namespace sm89

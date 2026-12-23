@@ -205,6 +205,166 @@ __device__ __forceinline__ void tgMain(const half* __restrict__ X, const half* _
   }
   cpWait<0>();
 }
+template <int C>
+__device__ __forceinline__ void tgMainH16(const half* __restrict__ X, const half* __restrict__ Wt, size_t row0, size_t pp,
+                                          unsigned char* smem, uint32_t (&acc)[4][8][2], size_t rs = C, size_t ks = 32) {
+  constexpr int KC = C / 32;
+  int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  int wm = warp & 1, wn = warp >> 1;
+  auto As = [&](int s) { return (half*)(smem + s * TG_STAGE); };
+  auto Bs = [&](int s) { return As(s) + 128 * 32; };
+  const int tid = threadIdx.x, l4 = lane >> 4, ar = wm * 64 + (lane & 15), kl = ((lane >> 3) & 1) * 8 + (lane & 7);
+  const int aBase = ar * 32 + ((l4 ^ ((ar >> 1) & 3)) << 3);
+  const int bBase = kl * 128 + wn * 64 + ((l4 ^ (lane & 7)) << 3);
+  const int dA = tgA(tid >> 2, (tid & 3) * 8), dB = tgB(tid >> 4, (tid & 15) * 8);
+  const half* sA[4]; bool okA[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    size_t q = row0 + (tid >> 2) + 32 * i;
+    okA[i] = q < pp;
+    sA[i] = X + (okA[i] ? q : (size_t)0) * rs + (tid & 3) * 8;
+  }
+  const half* sB = Wt + (size_t)(tid >> 4) * 128 + (tid & 15) * 8;
+  auto issue = [&](int kc) {
+    if (kc < KC) {
+      half *A = As(kc % TG_STAGES), *B = Bs(kc % TG_STAGES);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) cpAsync16(A + dA + i * 1024, sA[i] + kc * ks, okA[i]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) cpAsync16(B + dB + i * 1024, sB + (size_t)kc * 4096 + i * 1024, true);
+    }
+    cpCommit();
+  };
+#pragma unroll
+  for (int s0 = 0; s0 < TG_STAGES - 1; ++s0) issue(s0);
+  uint32_t af[2][4][4], bf[2][4][4];
+  auto load = [&](int buf, int kc, int ks_) {
+    const half *A = As(kc % TG_STAGES), *B = Bs(kc % TG_STAGES);
+    const half* a0 = A + (aBase ^ (ks_ * 16));
+    const half* b0 = B + ks_ * 2048;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) ldsm4(af[buf][mi], a0 + mi * 512);
+#pragma unroll
+    for (int nj = 0; nj < 4; ++nj) ldsm4t(bf[buf][nj], b0 + (bBase ^ (nj * 16)));
+  };
+  auto mmas = [&](int buf) {
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+      for (int nj = 0; nj < 4; ++nj) {
+        mma16816h(acc[mi][2 * nj], af[buf][mi], bf[buf][nj][0], bf[buf][nj][1]);
+        mma16816h(acc[mi][2 * nj + 1], af[buf][mi], bf[buf][nj][2], bf[buf][nj][3]);
+      }
+  };
+  cpWait<TG_STAGES - 2>();
+  __syncthreads();
+  issue(TG_STAGES - 1);
+  load(0, 0, 0);
+#pragma unroll
+  for (int kc = 0; kc < KC; ++kc) {
+    load(1, kc, 1);
+    mmas(0);
+    if (kc + 1 < KC) {
+      cpWait<TG_STAGES - 2>();
+      __syncthreads();
+      issue(kc + TG_STAGES);
+      load(0, kc + 1, 0);
+    }
+    mmas(1);
+  }
+  cpWait<0>();
+}
+template <int C, class TA, bool TR = false>
+__global__ void __launch_bounds__(128, 2) triInGemmH16K(const half* __restrict__ X, const float* __restrict__ pair,
+    const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
+    half* __restrict__ t2, int n, int np, size_t cs, float abScale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+  if constexpr (sizeof(TA) == 1) return;
+#endif
+  constexpr int NAB = C / 32, NT = NAB + C / 128, LDT = sizeof(TA) == 1 ? 80 : 72;
+  extern __shared__ __align__(16) unsigned char smem[];
+  int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  int wm = warp & 1, wn = warp >> 1;
+  const int t = gridDim.y > 1 ? (int)blockIdx.x : (int)(blockIdx.x % NT);
+  const size_t pp = (size_t)np * np, row0 = (gridDim.y > 1 ? (size_t)blockIdx.y : (size_t)(blockIdx.x / NT)) * 128;
+  const half* Wt = Wg + (size_t)t * C * 128;
+  float msk[4][2];
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      size_t q = row0 + wm * 64 + mi * 16 + g + h * 8;
+      float v = 0.f;
+      if (t < NAB && q < pp) {
+        unsigned u = (unsigned)q, i = u / (unsigned)np, j = u - i * (unsigned)np;
+        if (i < (unsigned)n && j < (unsigned)n) v = (mask ? mask[TR ? ((size_t)j * n + i) : ((size_t)i * n + j)] : 1.f) * abScale;
+      }
+      msk[mi][h] = v;
+    }
+  uint32_t acc[4][8][2] = {};
+  tgMainH16<C>(X, Wt, row0, pp, smem, acc);
+  __syncthreads();
+  if (t < NAB) {
+    TA* Ta = (TA*)smem + warp * 2 * 16 * LDT;
+    TA* Tb = Ta + 16 * LDT;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      int r0 = mi * 16 + g;
+      const float m0 = msk[mi][0], m1 = msk[mi][1];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        int chl = j * 4 + tig;
+        float2 p0 = __half22float2(asH2(acc[mi][j][0])), p1 = __half22float2(asH2(acc[mi][j][1]));
+        float2 q0 = __half22float2(asH2(acc[mi][j + 4][0])), q1 = __half22float2(asH2(acc[mi][j + 4][1]));
+        Ta[chl * LDT + r0] = TA(p0.x * sigmH(q0.x) * m0);
+        Tb[chl * LDT + r0] = TA(p0.y * sigmH(q0.y) * m0);
+        Ta[chl * LDT + r0 + 8] = TA(p1.x * sigmH(q1.x) * m1);
+        Tb[chl * LDT + r0 + 8] = TA(p1.y * sigmH(q1.y) * m1);
+      }
+    }
+    __syncwarp();
+    if constexpr (sizeof(TA) == 1) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        int idx = lane + 32 * i, chl = idx >> 2, r16 = (idx & 3) * 16;
+        size_t q = row0 + wm * 64 + r16;
+        if (q < cs) {
+          size_t at = (size_t)(t * 32 + wn * 16 + chl) * cs + q;
+          *reinterpret_cast<uint4*>(a + at) = *reinterpret_cast<const uint4*>(Ta + chl * LDT + r16);
+          *reinterpret_cast<uint4*>(b + at) = *reinterpret_cast<const uint4*>(Tb + chl * LDT + r16);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        int idx = lane + 32 * i, chl = idx >> 3, r8 = (idx & 7) * 8;
+        size_t q = row0 + wm * 64 + r8;
+        if (q < cs) {
+          size_t at = (size_t)(t * 32 + wn * 16 + chl) * cs + q;
+          *reinterpret_cast<uint4*>(a + at) = *reinterpret_cast<const uint4*>(Ta + chl * LDT + r8);
+          *reinterpret_cast<uint4*>(b + at) = *reinterpret_cast<const uint4*>(Tb + chl * LDT + r8);
+        }
+      }
+    }
+  } else {
+    auto t2At = [&](size_t q) -> size_t {
+      if constexpr (!TR) return q;
+      unsigned u = (unsigned)q, iq = u / (unsigned)np;
+      return (size_t)(u - iq * (unsigned)np) * (unsigned)np + iq;
+    };
+    int c0 = (t - NAB) * 128 + wn * 64 + 2 * tig;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      size_t q0 = row0 + wm * 64 + mi * 16 + g, q1 = q0 + 8;
+      size_t r0 = t2At(q0), r1 = t2At(q1);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        if (q0 < pp) *reinterpret_cast<uint32_t*>(t2 + r0 * C + c0 + j * 8) = acc[mi][j][0];
+        if (q1 < pp) *reinterpret_cast<uint32_t*>(t2 + r1 * C + c0 + j * 8) = acc[mi][j][1];
+      }
+    }
+  }
+}
 template <int C, class TA, bool TR = false>
 __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, const float* __restrict__ pair,
     const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
@@ -329,7 +489,7 @@ inline const half* triInGemmWeights(const std::string& pre, int C) {
 }
 template <int C, class TA>
 inline bool triInGemm(const float* pair, const float* mask, const float* sc, const float* of, const std::string& pre, TA* a, TA* b,
-                      half* t2, int n, int np, size_t cs, bool tr = false) {
+                      half* t2, int n, int np, size_t cs, bool tr = false, float abScale = 1.f) {
   // (from 384 channels: at 256 the LN pass it needs costs more than the GEMM saves - protenix2's trunk 713 -> 719 ms,
   // where OpenDDE's goes 1453 -> 1422 and IntelliFold-2's 2309 -> 2261; on FP8 tensor-core cards (sm_89, sm_120),
   // TA = __nv_fp8_e4m3 writes 1-byte e4m3 operands with 16-byte uint4 stores and tr = !outgoing so C = 384/512 take
@@ -342,16 +502,33 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   constexpr int NT = C / 32 + C / 128;
   half* X = scratch<half>("tri.lnplane", pp * C);
   dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);
+#if defined(SM89_TRIIN_H16) && SM89_TRIIN_H16
+  const bool useH16 = (ccOf() == 89 && approxAllowed(2));
+#else
+  const bool useH16 = false;
+#endif
   if (tr) {
     WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
-    static LF_TLS bool attrT = false;
-    if (!attrT) { smemAttr((triInGemmK<C, TA, true>), (int)smem); attrT = true; }
-    triInGemmK<C, TA, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);
+    if (useH16) {
+      static LF_TLS bool attrTH = false;
+      if (!attrTH) { smemAttr((triInGemmH16K<C, TA, true>), (int)smem); attrTH = true; }
+      triInGemmH16K<C, TA, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, abScale);
+    } else {
+      static LF_TLS bool attrT = false;
+      if (!attrT) { smemAttr((triInGemmK<C, TA, true>), (int)smem); attrT = true; }
+      triInGemmK<C, TA, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);
+    }
   } else {
     WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
-    static LF_TLS bool attr = false;
-    if (!attr) { smemAttr((triInGemmK<C, TA, false>), (int)smem); attr = true; }
-    triInGemmK<C, TA, false><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);
+    if (useH16 || abScale != 1.f) {
+      static LF_TLS bool attrH = false;
+      if (!attrH) { smemAttr((triInGemmH16K<C, TA, false>), (int)smem); attrH = true; }
+      triInGemmH16K<C, TA, false><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, abScale);
+    } else {
+      static LF_TLS bool attr = false;
+      if (!attr) { smemAttr((triInGemmK<C, TA, false>), (int)smem); attr = true; }
+      triInGemmK<C, TA, false><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);
+    }
   }
   return true;
 }
