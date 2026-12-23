@@ -1262,12 +1262,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             f8a::triIn8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pair, mask,
                         (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2q, true, n, np8, cs8, rm, C);
           bool in8Sm89 = false;
-#if defined(SM89_TRIIN8) && SM89_TRIIN8
           if (!tcIn && !in8 && CC == 384 && sm89::triIn384_8(pair, mask, pre, a8, b8, t2, true, n, np8, cs8, !outgoing)) {
             in8Sm89 = true;
             t2q = reinterpret_cast<__nv_fp8_e4m3*>(t2);
           }
-#endif
           if (!tcIn && !in8 && !in8Sm89 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
@@ -1285,10 +1283,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, f8);
           else triContractTN(np8, cs8, C, alpha, b8, a8, pb, f8);
           bool outSm89 = false;
-#if defined(SM89_TRIOUT) && SM89_TRIOUT
           if (CC == 384 && sm89::triOut384(true, in8 || in8Sm89, pb, pre, (in8 || in8Sm89) ? (const void*)t2q : (const void*)t2, into(pair), n, np8))
             outSm89 = true;
-#endif
           if (!outSm89) {
             if (in8 || in8Sm89) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                                         Wh(pre + ".outputProjection"), t2q, into(pair), n, np8);
@@ -1306,9 +1302,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
           bool in16Sm89 = false;
-#if defined(SM89_TRIIN_H16_FAST) && SM89_TRIIN_H16_FAST
           if (CC == 384 && sm89::triIn384_H16(pair, mask, pre, ab, bb, t2, n, np, cs, false)) in16Sm89 = true;
-#endif
           // (the GEMM-shaped input kernel where this device has its shared memory; else triIn256K)
           if (!in16Sm89 && !triInGemm<CC, __nv_bfloat16>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                            pre, ab, bb, t2, n, np, cs)) {
@@ -1325,9 +1319,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             });
           }
           triContractBf16(outgoing, np, cs, C, alpha, ab, bb, pb);
-#if defined(SM89_TRIOUT) && SM89_TRIOUT
           if (CC == 384 && sm89::triOut384(true, false, pb, pre, t2, into(pair), n, np)) return;
-#endif
           triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                 Wh(pre + ".outputProjection"), t2, into(pair), n, np);
         });
@@ -1429,9 +1421,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   // (the fused 128-channel kernel adds in place, so not under a redirected residual - nothing parallel is 128 wide)
   // (an FP8 card at 128 channels: the transition on e4m3 MMAs, fp8host.cuh's SwiGLU form, else the f16 fused kernel)
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
-#if defined(SM89_TRANS) && SM89_TRANS
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && sm89::pairTransition384(x, rows, C, I, pre)) return;
-#endif
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && fusedTransition(x, rows, C, I, pre)) return;
   // (Hopper, 256 channels widened to 1,024 - Protenix-2, Chai-1 - on a bf16 pair: ESMFold2's whole transition in one
   // wgmma kernel, f16 operands and f32 sums, the [rows, 1,024] gated activation never written; hopper-sync's 8c7215aa, 1.24x the
@@ -2017,21 +2007,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // each chunk's q/k/v/gate take it again from the pair (a column chunk gathered transposed first). In
   // place that is safe: a row chunk writes only its own rows, a column chunk only its own columns, and the
   // bias is all taken before any is written.
-#if defined(SM89_GRID8) && SM89_GRID8
   if constexpr (std::is_same_v<T, half>) {
-    if (C == 384 && heads == 12 && D == 32 && fp8Tensor() && fp8Attn() && sm89::enabled()) {
-      std::string qkvg8Name = qkvgWeight(pre, C, Wd, true);
+    if (C == 384 && heads == 12 && D == 32 && sm89::enabled()) {
+      std::string qkvgName = qkvgWeight(pre, C, Wd, true);
       std::string wb16Name = heads == 16 ? (pre + ".pairBiasProjection")
                                          : concatColumns(pre + ".pairBiasProjection~pad16", C, {{pre + ".pairBiasProjection", heads, false}, {"", 16 - heads, false}});
-#if defined(SM89_FLASH8_RR)
-      const int rrMode = SM89_FLASH8_RR;
-#else
-      const int rrMode = 3;
-#endif
-      if (sm89::gridAttn8_384(pair, mask, n, C, heads, D, pre, tr, swapBias, qkvg8Name, wb16Name, rrMode)) return;
+      if (fp8Tensor() && fp8Attn()) {
+        if (sm89::gridAttn8_384(pair, mask, n, C, heads, D, pre, tr, swapBias, qkvgName, wb16Name)) return;
+      } else if (!fp8Tensor()) {
+        if (sm89::gridAttnH16_384(pair, mask, n, C, heads, D, pre, tr, swapBias, qkvgName, wb16Name)) return;
+      }
     }
   }
-#endif
   const bool streamNorm = shortPair(pairs, C);
   T* norm = streamNorm ? nullptr : scratch<T>("grid.norm", pairs * C);
   float* raw = scratch<float>("grid.rawbias", pairs * heads);
@@ -2074,11 +2061,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // into 256 + 5 rows and OpenDDE's n = 522 structural subtokens into 256 + 256 + 10 rows (protenix2 trunk 747.8 -> 704.3 ms,
   // opendde trunk 1288.2 -> 1228.1 ms, intellifold2 trunk 1937.3 -> 1891.9 ms)
   const size_t perRow = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8));
-#if defined(SM89_FLASH_A16) && SM89_FLASH_A16
-  size_t maxR = shortPair(pairs, C) ? 256 : std::max<size_t>(ccOf() == 89 ? 1024 : 256, ((size_t)1 << (ccOf() == 89 ? 20 : 19)) / std::max(n, 1));
-#else
-  size_t maxR = shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
-#endif
+  const bool sm89Wide = ccOf() == 89 && approxAllowed(2);
+  size_t maxR = shortPair(pairs, C) ? 256 : std::max<size_t>(sm89Wide ? 1024 : 256, ((size_t)1 << (sm89Wide ? 20 : 19)) / std::max(n, 1));
   R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
   float scale = 1.f / sqrtf((float)D);
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
@@ -2111,12 +2095,6 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       gatherTransposedK<<<blocks(prs * C * sizeof(T) / 16), 256, 0, STREAM>>>(norm, g, n, C, r0, rows, sizeof(T));
       act = g;
     }
-#if defined(SM89_GRID16) && SM89_GRID16
-    if constexpr (std::is_same_v<T, half>) {
-      if (sm89::enabled() && !fp8Tensor() && C == 384 && Wd == 384) sm89::gridQkvgH16(act, qkvgOut, prs, qkvg);
-      else linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
-    } else
-#endif
     linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
     if (gateBias) addGateBiasK<T><<<blocks(prs * Wd), 256, 0, STREAM>>>(qkvgOut, gateBias, prs, Wd);
     if constexpr (std::is_same_v<T, half>) {
@@ -2124,40 +2102,6 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const bool trOut = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
       if (PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
         using B16 = __nv_bfloat16;
-#if defined(SM89_FLASH8_WIDE) && SM89_FLASH8_WIDE
-        if (C >= 256 && D == 32 && !m && fp8Tensor() && fp8Attn() && approxAllowed(2)) {
-#if defined(SM89_GRIDOUT) && SM89_GRIDOUT
-          if (ccOf() == 89 && C == 384 && (Wd == 384 || Wd == 256 || Wd == 128)) {
-            using F8 = __nv_fp8_e4m3;
-            F8* g8 = scratch<F8>("grid.gathered8", prs * Wd);
-#if defined(SM89_FLASH8_PV16) && SM89_FLASH8_PV16
-            flash8RunDirect<F8, true>(qkvgOut, bias, stride, g8, n, heads, rows, scale, trOut);
-#else
-            flash8RunDirect<F8, false>(qkvgOut, bias, stride, g8, n, heads, rows, scale, trOut);
-#endif
-            sm89::gridOutAdd8(g8, pairRow(into(pair), r0 * n, C), prs, Wd, C, pre + ".outputProjection");
-            continue;
-          }
-#endif
-          B16* g16 = scratch<B16>("grid.gathered", prs * Wd);
-#if defined(SM89_FLASH8_PV16) && SM89_FLASH8_PV16
-          flash8RunDirect<B16, true>(qkvgOut, bias, stride, g16, n, heads, rows, scale, trOut);
-#else
-          flash8RunDirect<B16, false>(qkvgOut, bias, stride, g16, n, heads, rows, scale, trOut);
-#endif
-          linear<B16, B16>(g16, reinterpret_cast<B16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
-          continue;
-        }
-#endif
-#if defined(SM89_GRIDOUT) && SM89_GRIDOUT
-        if (ccOf() == 89 && approxAllowed(2) && C == 384 && (Wd == 384 || Wd == 256 || Wd == 128)) {
-          half* gh = scratch<half>("grid.gatheredh", prs * Wd);
-          if (flashGrid2RDirect<half>(qkvgOut, bias, stride, m, gh, n, heads, D, rows, scale, trOut)) {
-            sm89::gridOutAddH16(gh, pairRow(into(pair), r0 * n, C), prs, Wd, C, pre + ".outputProjection");
-            continue;
-          }
-        }
-#endif
         B16* g16 = scratch<B16>("grid.gathered", prs * Wd);
         if (flashGrid2RDirect<B16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut)) {
           linear<B16, B16>(g16, reinterpret_cast<B16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);

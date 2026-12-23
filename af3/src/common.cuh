@@ -2896,17 +2896,6 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
     fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
   }
   bool tf32 = std::is_same_v<T, float> && F32_TF32;
-#if defined(SM89_CUBLAS16F) && SM89_CUBLAS16F
-  if constexpr (std::is_same_v<T, half> && std::is_same_v<TY, half>) {
-    if (ccOf() == 89 && approxAllowed(2)) {
-      const __half oneH = __float2half(alpha), betaH = __float2half(beta);
-      CB(cublasGemmEx(H, transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &oneH,
-                      Wp, CUDA_R_16F, transposed ? in : out, X, CUDA_R_16F, in, &betaH,
-                      Y, CUDA_R_16F, out, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-      return;
-    }
-  }
-#endif
   CB(cublasGemmEx(H, transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &one,
                   Wp, cudaType<T>(), transposed ? in : out, X, cudaType<T>(), in, &beta,
                   Y, cudaType<TY>(), out, tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,

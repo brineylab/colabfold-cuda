@@ -3210,7 +3210,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   memReport("  trunk: pairformer");
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they
   // put a recycle pass's peak at its embedding (17.71 against 12.88 GB at 1572 tokens)
-  if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st." });
+  if (tight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "sm89." });
   onSeam("trunk_out_pair", t.pair, pairs * t.C);
   onSeam("single", t.single, (size_t)t.n * t.Cs);
 }

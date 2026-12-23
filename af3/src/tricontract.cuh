@@ -99,11 +99,7 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   static LF_TLS cublasLtHandle_t lt = nullptr;
   static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int, int>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
-#if defined(SM89_FP8_FASTACC) && SM89_FP8_FASTACC
   const int8_t fastAcc = (ccOf() == 89 && approxAllowed(2)) ? 1 : 0;
-#else
-  const int8_t fastAcc = 0;
-#endif
   auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct, (int)fastAcc);
   auto it = plans.find(key);
   if (it == plans.end()) {
@@ -123,24 +119,30 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     pl.lc = layout(ct, m, n, ldc, sC);
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
-    size_t wsCap = (size_t)32 << 20;
+    size_t wsCap = 0;
     bool timed = false;
-#if defined(SM89_TRICONT_LT) && SM89_TRICONT_LT
     if (ccOf() == 89 && approxAllowed(2)) {
       cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
       cudaStreamIsCapturing(STREAM, &cap);
       if (cap == cudaStreamCaptureStatusNone && beta == 0.f) {
-        CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsCap, sizeof(wsCap)));
-        if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 16, res, &got) == CUBLAS_STATUS_SUCCESS && got > 0) {
-          void* tmpWs = scratch<unsigned char>("tri.fp8ws", wsCap);
+        for (size_t tryWs : { (size_t)0, (size_t)32 << 20 }) {
+          CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &tryWs, sizeof(tryWs)));
+          if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 16, res, &got) == CUBLAS_STATUS_SUCCESS && got > 0) {
+            wsCap = tryWs; break;
+          }
+        }
+        if (got > 0) {
+          void* tmpWs = wsCap ? scratch<unsigned char>("tri.fp8ws", wsCap) : nullptr;
           float bestMs = 1e9f; int bestIdx = -1;
           cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
           int limit = got < 8 ? got : 8;
           for (int i = 0; i < limit; ++i) {
             if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
             if (cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.lc, &res[i].algo, tmpWs, res[i].workspaceSize, STREAM) != CUBLAS_STATUS_SUCCESS) continue;
-            CK(cudaEventRecord(e0, STREAM));
             cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.lc, &res[i].algo, tmpWs, res[i].workspaceSize, STREAM);
+            CK(cudaEventRecord(e0, STREAM));
+            for (int r = 0; r < 6; ++r)
+              cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.lc, &res[i].algo, tmpWs, res[i].workspaceSize, STREAM);
             CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
             float ms = 0.f; CK(cudaEventElapsedTime(&ms, e0, e1));
             if (ms < bestMs) { bestMs = ms; bestIdx = i; }
@@ -150,7 +152,6 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
         }
       }
     }
-#endif
     if (!timed) {
       got = 0;
       for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {      // (no workspace where one suffices: a CUDA graph captures it as it is)
@@ -178,7 +179,6 @@ inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, 
 inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const __nv_bfloat16* a,
                             const __nv_bfloat16* b, __nv_bfloat16* p, bool planAll = false) {
   const float zero = 0.f;
-#if defined(SM89_TRICONT_LT) && SM89_TRICONT_LT
   if (ccOf() == 89 && approxAllowed(2) && np >= 192) {
     struct Plan89 { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; size_t ws; bool ok; };
     static LF_TLS cublasLtHandle_t lt89 = nullptr;
@@ -196,33 +196,47 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
       CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
       CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
       cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
-      size_t wsCap = (size_t)32 << 20;
+      size_t wsCap = 0;
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsCap, sizeof(wsCap)));
-      cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+      cublasLtMatmulHeuristicResult_t res[24]; int got = 0;
       CB(cublasLtMatmulAlgoGetHeuristic(lt89, pl.op, pl.l, pl.l, pl.l, pl.l, pref, 16, res, &got));
+      if ((double)np * np * np >= oneChannelFrom()) {
+        cublasLtMatrixLayout_t l1; CB(cublasLtMatrixLayoutCreate(&l1, CUDA_R_16BF, np, np, np));
+        cublasLtMatmulHeuristicResult_t res1[8]; int got1 = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(lt89, pl.op, l1, l1, l1, l1, pref, 8, res1, &got1) == CUBLAS_STATUS_SUCCESS) {
+          for (int i = 0; i < got1 && got < 24; ++i) {
+            cublasLtMatmulHeuristicResult_t chk;
+            if (res1[i].state == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulAlgoCheck(lt89, pl.op, pl.l, pl.l, pl.l, pl.l, &res1[i].algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+                chk.workspaceSize == 0) { res[got++] = res1[i]; }
+          }
+        }
+        cublasLtMatrixLayoutDestroy(l1);
+      }
       CB(cublasLtMatmulPreferenceDestroy(pref));
       cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
       cudaStreamIsCapturing(STREAM, &cap);
       if (got > 0 && cap == cudaStreamCaptureStatusNone) {
-        void* tmpWs = scratch<unsigned char>("tri.bf16ws", wsCap);
         float bestMs = 1e9f; int bestIdx = -1;
         cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-        int limit = got < 12 ? got : 12;
+        int limit = got < 24 ? got : 24;
         const __nv_bfloat16 *A = outgoing ? b : a, *B = outgoing ? a : b;
         for (int i = 0; i < limit; ++i) {
           if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
-          if (cublasLtMatmul(lt89, pl.op, &alpha, A, pl.l, B, pl.l, &zero, p, pl.l, p, pl.l, &res[i].algo, tmpWs, res[i].workspaceSize, STREAM) != CUBLAS_STATUS_SUCCESS) continue;
+          if (cublasLtMatmul(lt89, pl.op, &alpha, A, pl.l, B, pl.l, &zero, p, pl.l, p, pl.l, &res[i].algo, nullptr, 0, STREAM) != CUBLAS_STATUS_SUCCESS) continue;
+          cublasLtMatmul(lt89, pl.op, &alpha, A, pl.l, B, pl.l, &zero, p, pl.l, p, pl.l, &res[i].algo, nullptr, 0, STREAM);
           CK(cudaEventRecord(e0, STREAM));
-          cublasLtMatmul(lt89, pl.op, &alpha, A, pl.l, B, pl.l, &zero, p, pl.l, p, pl.l, &res[i].algo, tmpWs, res[i].workspaceSize, STREAM);
+          for (int r = 0; r < 4; ++r)
+            cublasLtMatmul(lt89, pl.op, &alpha, A, pl.l, B, pl.l, &zero, p, pl.l, p, pl.l, &res[i].algo, nullptr, 0, STREAM);
           CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
           float ms = 0.f; CK(cudaEventElapsedTime(&ms, e0, e1));
           if (ms < bestMs) { bestMs = ms; bestIdx = i; }
         }
         CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
-        if (bestIdx >= 0) { pl.algo = res[bestIdx].algo; pl.ws = res[bestIdx].workspaceSize; pl.ok = true; }
+        if (bestIdx >= 0) { pl.algo = res[bestIdx].algo; pl.ws = 0; pl.ok = true; }
       } else if (got > 0) {
         for (int i = 0; i < got && !pl.ok; ++i)
-          if (res[i].state == CUBLAS_STATUS_SUCCESS) { pl.algo = res[i].algo; pl.ws = res[i].workspaceSize; pl.ok = true; }
+          if (res[i].state == CUBLAS_STATUS_SUCCESS) { pl.algo = res[i].algo; pl.ws = 0; pl.ok = true; }
       }
       it = plans89.emplace(std::make_tuple(np, outgoing, C, cs), pl).first;
     }
@@ -234,7 +248,6 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
       return;
     }
   }
-#endif
   const bool window = np >= 200 && np <= 352;
   if (window || (planAll && (double)np * np * np < oneChannelFrom())) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };

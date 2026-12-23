@@ -1461,7 +1461,30 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
-    { std::string wq = qkvgWeight(B, C, Wd, false); if (grows) linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq); }
+    bool diffAttnDone = false;
+    if constexpr (std::is_same_v<T, half>) {
+      if (sm89::enabled() && fp8Tensor() && !tok && !shardedQ && !bfork && !hasW(B + ".queryLayerNormScale") &&
+          MASK_ALL_ONES && C == 768 && Wd == 768 && heads == 16 && D == 48 && krows == (size_t)NS * n) {
+        if (tc.pn16 && tc.oneBlock) refreshBlockBias(b, n);
+        else if (tc.pn16 && b % perSuper == 0 && b / perSuper >= tc.kept) refreshSuperBlockBias(b / perSuper, n);
+        std::string wq = qkvgWeight(B, C, Wd, false);
+        diffAttnDone = sm89::diffAttn8_D48(at(x, C), at(att, C), tc.biasHalf[b], tc.stride,
+                                           hasW(B + ".qBias") ? W(B + ".qBias") : nullptr,
+                                           n, NS, B, wq, ADA_RAW ? 2.f : 1.f);
+      }
+    }
+    if (!diffAttnDone) {
+    {
+      std::string wq = qkvgWeight(B, C, Wd, false);
+      if (grows) {
+        bool done = false;
+        if constexpr (std::is_same_v<T, half>) {
+          done = sm89::diffLinear8(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq, 1.f);
+          if (!done) done = sm89::diffLinearH16(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq, 1.f);
+        }
+        if (!done) linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq);
+      }
+    }
     bool kqNorm = hasW(B + ".queryLayerNormScale");
     if (kqNorm && krows) {
       if (Wd == 768)
@@ -1518,16 +1541,36 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       gateTK<T><<<blocks(rows * Wd), 256, 0, STREAM>>>(o, qkvg, (int)rows, Wd);
     }
     // (chai has no gating query: its zero weights gate by exactly 0.5, undone here)
-    if (grows) linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
+    if (grows) {
+      bool done = false;
+      if constexpr (std::is_same_v<T, half>) {
+        done = sm89::diffLinear8(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", ADA_RAW ? 2.f : 1.f);
+        if (!done) done = sm89::diffLinearH16(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", ADA_RAW ? 2.f : 1.f);
+      }
+      if (!done) linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
+    }
+    } // !diffAttnDone
     if (krows && !noResidual) {
       gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
     }
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
     Side side = bfork ? Side(sideStream().ev[2], sideStream().ev[3]) : Side();      // (joined at the end of the block)
     if (grows) {
-      linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
-      swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
-      linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
+      bool ffnDone = false;
+      if constexpr (std::is_same_v<T, half>) {
+        if (!up && !tok) {
+          ffnDone = sm89::diffFfn8(at(tn, C), at(proj, C), (size_t)krows, C, I, B, w1);
+          if (!ffnDone && sm89::diffTransUpH16(at(tn, C), at(gated, I), (size_t)krows, C, I, B, w1)) {
+            if (sm89::diffLinearH16(at(gated, I), at(proj, C), (size_t)krows, I, C, B + ".ffwTransition2", 1.f)) ffnDone = true;
+            else { linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2"); ffnDone = true; }
+          }
+        }
+      }
+      if (!ffnDone) {
+        linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
+        swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
+        linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
+      }
     }
   }
   // the last block's transition residual
