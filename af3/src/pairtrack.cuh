@@ -954,6 +954,41 @@ inline bool blockedFused(int n, int C) {
 inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
                               bool divideByLength) {
   using B16 = __nv_bfloat16; using TQ = __nv_fp8_e4m3;
+  if (C == 384 && PAIR16 && sm89::enabled()) {
+    const int np = (n + 15) / 16 * 16; const size_t cs = (size_t)np * np;
+    const float alpha = divideByLength ? 1.f / n : 1.f;
+    constexpr float scaleP = 0.125f;
+    const float ratio = scaleP / alpha;
+    const float eps = 1e-5f * ratio * ratio;
+    TQ* b = scratch<TQ>("trib.bq", cs * C);
+    int width = (int)std::max<size_t>(16, std::min<size_t>(np, (CHUNK / C) / np / 16 * 16));
+    {
+      const size_t perRow = (size_t)np * C * 4;
+      width = (int)std::max<size_t>(width, std::min<size_t>(np, leverRows("tri.blockRows", perRow, 1024, spareKept(cardBytes(), 16)) / 16 * 16));
+    }
+    TQ* a = scratch<TQ>("trib.aq", (size_t)width * np * C);
+    TQ* p8 = scratch<TQ>("trib.p8", (size_t)width * np * C);
+    half* t2 = scratch<half>("trib.t2", (size_t)width * np * C);
+    TQ* t2q = reinterpret_cast<TQ*>(t2);
+    sm89::triIn384_8Rect(pair, mask, pre, nullptr, b, nullptr, n, 0, 0, np, np, cs, !outgoing, 1);
+    int lo, hi; mg::myShare(pair, np, 16, lo, hi);
+    for (int k0 = lo; k0 < std::min(hi, n); k0 += width) {
+      int w = std::min(width, hi - k0);
+      const size_t rs = (size_t)w * np;
+      if (outgoing) {
+        sm89::triIn384_8Rect(pair, mask, pre, a, nullptr, t2q, n, k0, 0, w, np, rs, false, 2);
+        fp8GemmTN(np, w, np, scaleP, b, np, (long long)cs, a, np, (long long)rs, p8, np, (long long)rs, C, CUDA_R_8F_E4M3, 0.f, t2);
+        sm89::triOut384_E4Rect(true, p8, pre, t2q, into(pair), n, k0, 0, w, np, eps);
+      } else {
+        sm89::triIn384_8Rect(pair, mask, pre, a, nullptr, t2q, n, k0, 0, w, np, rs, true, 2);
+        fp8GemmTN(w, np, np, scaleP, a, np, (long long)rs, b, np, (long long)cs, p8, w, (long long)rs, C, CUDA_R_8F_E4M3, 0.f, t2);
+        sm89::triOut384_E4Rect(true, p8, pre, t2q, into(pair), n, 0, k0, np, w, eps);
+      }
+    }
+    releaseScratch({ "trib." });
+    if (mg::splitting(pair)) mg::exchange(!outgoing, n, C, PAIR16 ? 2 : 4, np, 16);
+    return;
+  }
   const int np = (n + 15) / 16 * 16; const size_t cs = (size_t)np * np;
   const float alpha = divideByLength ? 1.f / n : 1.f;
   const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
@@ -1013,6 +1048,46 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
 inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
                                  bool divideByLength, int np) {
   if (fp8Tensor()) { triangleBlockedTN(pair, mask, n, C, pre, outgoing, divideByLength); return; }
+  if (C == 384 && sm89::enabled()) {
+    const size_t cs = (size_t)np * np;
+    const float alpha = divideByLength ? 1.f / n : 1.f;
+    constexpr float abScale = 0.0625f;
+    const float ratio = (abScale * abScale) / alpha;
+    const float eps = 1e-5f * ratio * ratio;
+    half* bh = scratch<half>("trib.bbf", cs * C);
+    int width = (int)std::max<size_t>(8, std::min<size_t>(np, (CHUNK / C) / np / 8 * 8));
+    {
+      const size_t perRow = (size_t)np * C * 6;
+      width = (int)std::max<size_t>(width, std::min<size_t>(np, leverRows("tri.blockRows", perRow, 1024, spareKept(cardBytes(), 64)) / 8 * 8));
+    }
+    half *ah, *ph, *t2;
+    for (;; width = std::max(8, width / 2 / 8 * 8)) {
+      const bool last = width == 8;
+      ah = scratch<half>("trib.abf", (size_t)width * np * C, last);
+      ph = ah ? scratch<half>("trib.pbf", (size_t)width * np * C, last) : nullptr;
+      t2 = ph ? scratch<half>("trib.t2", (size_t)width * np * C, last) : nullptr;
+      if (t2) break;
+      releaseScratch({ "trib.abf", "trib.pbf", "trib.t2" });
+    }
+    sm89::triIn384_H16Rect(pair, mask, pre, nullptr, bh, nullptr, n, 0, 0, np, np, cs, false, 1, abScale);
+    int lo, hi; mg::myShare(pair, np, 8, lo, hi);
+    for (int k0 = lo; k0 < std::min(hi, n); k0 += width) {
+      int w = std::min(width, hi - k0);
+      const size_t rs = (size_t)w * np;
+      if (outgoing) {
+        sm89::triIn384_H16Rect(pair, mask, pre, ah, nullptr, t2, n, k0, 0, w, np, rs, false, 2, abScale);
+        triContractF16LtRect(CUBLAS_OP_T, CUBLAS_OP_N, np, w, np, 1.f, bh, np, cs, ah, np, rs, ph, np, rs, C);
+        sm89::triOut384_H16V2(ph, pre, t2, into(pair), n, k0, 0, w, np, eps);
+      } else {
+        sm89::triIn384_H16Rect(pair, mask, pre, ah, nullptr, t2, n, 0, k0, np, w, rs, false, 2, abScale);
+        triContractF16LtRect(CUBLAS_OP_N, CUBLAS_OP_T, w, np, np, 1.f, ah, w, rs, bh, np, cs, ph, w, rs, C);
+        sm89::triOut384_H16V2(ph, pre, t2, into(pair), n, 0, k0, np, w, eps);
+      }
+    }
+    releaseScratch({ "trib." });
+    if (mg::splitting(pair)) mg::exchange(!outgoing, n, C, PAIR16 ? 2 : 4, np, 8);
+    return;
+  }
   using B16 = __nv_bfloat16;
   const size_t cs = (size_t)np * np;
   const float alpha = divideByLength ? 1.f / n : 1.f;
@@ -1166,8 +1241,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // (TIGHT_STACK: a narrower stack - the template's 64 channels - on a trunk short of room, where its own pair is
     // under the threshold but the card is not: its whole form, 1.5 GB at 1530 tokens, was what ran out)
     // (multi-GPU: the blocked form, whose blocks the ranks share)
-    if (TIGHT_STACK || mg::splitting(pair) || !lever("tri.whole", 5 * cs * C * 2, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" })) {
-      releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" });
+    if (TIGHT_STACK || mg::splitting(pair) || !lever("tri.whole", 5 * cs * C * 2, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.a8", "tri.b8", "tri.p8", "tri.t2whole" })) {
+      releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.a8", "tri.b8", "tri.p8", "tri.t2whole" });
       triangleBlocked<T>(pair, mask, n, C, pre, outgoing, divideByLength, np);
       return;
     }
@@ -1242,7 +1317,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       if (f8) {
         using F8 = __nv_fp8_e4m3;
         F8* a8 = scratch<F8>("tri.a8", cs8 * C); F8* b8 = scratch<F8>("tri.b8", cs8 * C);
-        __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
+        const bool e4Prod = (PAIR16 && C == 384 && sm89::enabled());
+        F8* p8 = e4Prod ? scratch<F8>("tri.p8", cs8 * C) : nullptr;
+        __nv_bfloat16* pb = e4Prod ? nullptr : scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
         RectMap rm; rm.T = !outgoing;
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
@@ -1250,12 +1327,6 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool tcIn = CC == 128 &&
             ptc::triInTcRun(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                             Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, !outgoing);
-          // (an FP8 card: the input kernel itself on e4m3 MMAs, fp8host.cuh - triIn256K's form at 128 channels, half its
-          // fragments and stage bytes; the f16-MMA kernels where that form does not apply)
-          // ...writing the output gate t2 e4m3 as well (half the bytes the output kernel, at the memory, reads back: AF2's
-          // triangleOutK 81 -> 66 ms at 522 residues on the same card)
-          // (in t2's own buffer, which is twice the bytes an e4m3 gate wants: no second allocation, and the next call's
-          // f16 path finds it at its own size)
           const bool t28 = !tcIn && CC == 128 && f8a::triIn8Applies(C);
           __nv_fp8_e4m3* t2q = t28 ? reinterpret_cast<__nv_fp8_e4m3*>(t2) : nullptr;
           const bool in8 = t28 &&
@@ -1279,6 +1350,16 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                   pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2, n, np8, cs8, nullptr, rm));
             });
           }
+          if (e4Prod && CC == 384) {
+            constexpr float scaleP = 0.125f;
+            const float ratio = scaleP / alpha;
+            const float eps = 1e-5f * ratio * ratio;
+            const F8 *A = outgoing ? b8 : a8, *B = outgoing ? a8 : b8;
+            fp8GemmTN(np8, np8, np8, scaleP, A, np8, (long long)cs8, B, np8, (long long)cs8, p8, np8, (long long)cs8, C,
+                      CUDA_R_8F_E4M3, 0.f, t2);
+            if (sm89::triOut384_E4(in8 || in8Sm89, p8, pre, (in8 || in8Sm89) ? (const void*)t2q : (const void*)t2, into(pair), n, np8, eps))
+              return;
+          }
           // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with the transposed operands, sum_k b'[i][k] a'[j][k])
           if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, f8);
           else triContractTN(np8, cs8, C, alpha, b8, a8, pb, f8);
@@ -1301,6 +1382,19 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs * C);
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
+          if (CC == 384 && sm89::enabled()) {
+            // Scaled FP16 contraction via cuBLASLt CUBLAS_COMPUTE_16F NT + exact scale-invariant centerNorm
+            constexpr float abScale = 0.0625f;
+            const float ratio = (abScale * abScale) / alpha;
+            const float eps = 1e-5f * ratio * ratio;
+            half* ah = reinterpret_cast<half*>(ab);
+            half* bh = reinterpret_cast<half*>(bb);
+            half* ph = reinterpret_cast<half*>(pb);
+            if (sm89::triIn384_H16_F16(pair, mask, pre, ah, bh, t2, n, np, cs, outgoing, abScale)) {
+              triContractF16LtNT(np, cs, C, 1.f, outgoing ? bh : ah, outgoing ? ah : bh, ph);
+              if (sm89::triOut384(false, false, ph, pre, t2, into(pair), n, np, eps)) return;
+            }
+          }
           bool in16Sm89 = false;
           if (CC == 384 && sm89::triIn384_H16(pair, mask, pre, ab, bb, t2, n, np, cs, false)) in16Sm89 = true;
           // (the GEMM-shaped input kernel where this device has its shared memory; else triIn256K)

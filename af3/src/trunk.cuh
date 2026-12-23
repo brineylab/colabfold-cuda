@@ -2655,7 +2655,7 @@ struct Private { Private() { SCRATCH_NS = "side."; } ~Private() { SCRATCH_NS = n
 }  // namespace sidetrack
 template <class T>
 void singleTrack(float* single, const float* pair, const float* seqMask, int n, int C, int Cs,
-                 const std::string& B, const float* extraBias = nullptr, int shardLo = -1) {
+                 const std::string& B, const float* extraBias = nullptr, int shardLo = -1, bool plReady = false) {
   // shardLo >= 0: several GPUs on a sharded pair (sharded.cuh) - `pair` is this rank's slab, rows from shardLo; the
   // query-row blocks are this rank's rows, their outputs all-gathered
   // a bf16 pair (PAIR16) is read here only for the pair logits; everything else is the f32 single
@@ -2761,19 +2761,21 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
   else sidetrack::join();
   float* pl = scratch<float>(side ? (sidetrack::slot ? "st.pl1" : "st.pl0") : "st.pl", pairs * heads);
   if (side) sidetrack::slot ^= 1;
-  bool fused = false, extraFused = false;
+  bool fused = plReady, extraFused = false;
   if constexpr (std::is_same_v<T, half>) {
-    if (C == 128 && heads == 16) {     // one kernel: LN, the projection, the head-major layout
-      PAIR16 = pair16;
-      lnHeads128<16>(pair, B + ".singlePairLogitsNormScale", B + ".singlePairLogitsNormOffset",
-                     B + ".singlePairLogitsProjection", pl, pairs, extraBias);
-      PAIR16 = false;
-      fused = extraFused = true;
-    } else {
-      PAIR16 = pair16;
-      fused = lnNormHeads(pair, nullptr, pl, pairs, C, heads, B + ".singlePairLogitsNormScale",
-                          B + ".singlePairLogitsNormOffset", B + ".singlePairLogitsProjection");
-      PAIR16 = false;
+    if (!fused) {
+      if (C == 128 && heads == 16) {     // one kernel: LN, the projection, the head-major layout
+        PAIR16 = pair16;
+        lnHeads128<16>(pair, B + ".singlePairLogitsNormScale", B + ".singlePairLogitsNormOffset",
+                       B + ".singlePairLogitsProjection", pl, pairs, extraBias);
+        PAIR16 = false;
+        fused = extraFused = true;
+      } else {
+        PAIR16 = pair16;
+        fused = lnNormHeads(pair, nullptr, pl, pairs, C, heads, B + ".singlePairLogitsNormScale",
+                            B + ".singlePairLogitsNormOffset", B + ".singlePairLogitsProjection");
+        PAIR16 = false;
+      }
     }
   }
   if (!fused) {
@@ -2851,8 +2853,28 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
                    extraBias); stage("single");
     return;
   }
-  pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair((size_t)n * n, C));
-  singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");
+  const size_t pairs = (size_t)n * n;
+  const bool shortP = shortPair(pairs, C);
+  bool fusePl = false;
+  if constexpr (std::is_same_v<T, half>) {
+    if (sm89::enabled() && C == 384 && !shortP && !mg::splitting(pair) && pairs >= 4096 &&
+        !isDeadSingleAttention(B) && !isDeadTransition(B + ".pairTransition") &&
+        hasW(B + ".singlePairLogitsProjection") && (int)M.meta(B + ".singleAttention.heads") == 16) {
+      const bool side = sidetrack::ON && !STAGES && pairs * 16 * sizeof(float) < SHARED_MIN;
+      std::optional<sidetrack::Private> priv;
+      if (side) { sidetrack::ensure(); priv.emplace(); }
+      else sidetrack::join();
+      float* prePl = scratch<float>(side ? (sidetrack::slot ? "st.pl1" : "st.pl0") : "st.pl", pairs * 16);
+      sm89::PENDING_HEADS = { prePl, W(B + ".singlePairLogitsNormScale"),
+                              W(B + ".singlePairLogitsNormOffset"),
+                              Wh(B + ".singlePairLogitsProjection"), false };
+      fusePl = true;
+    }
+  }
+  pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortP);
+  const bool plDone = fusePl && sm89::PENDING_HEADS.done;
+  sm89::PENDING_HEADS = {};
+  singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, plDone); stage("single");
 }
 template <class T>
 void pairformerBlock(Trunk& t, int k) {

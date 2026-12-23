@@ -770,7 +770,7 @@ template <class TP, class PT>
 __global__ void __launch_bounds__(128, 2)
 triOutH16_384K(const TP* __restrict__ prod, const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
                const half* __restrict__ Wp, const half* __restrict__ t2, float* __restrict__ pair,
-               int n, int np) {
+               int n, int np, float eps) {
   constexpr int C = 384, R = 64, WARPS = 4, NTH = 128, NC = 32, KST = 128;
   extern __shared__ __align__(16) unsigned char smem[];
   TP* Ps = reinterpret_cast<TP*>(smem);
@@ -797,7 +797,7 @@ triOutH16_384K(const TP* __restrict__ prod, const float* __restrict__ cnScale, c
 #pragma unroll
     for (int k = 0; k < 12; ++k) { float d = v[k] - mean; q += d * d; }
     for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
-    if (lane == 0) { stat[r] = mean; stat[R + r] = rsqrtf(q / C + 1e-5f); }
+    if (lane == 0) { stat[r] = mean; stat[R + r] = rsqrtf(q / C + eps); }
   };
   for (int r = 2 * warp; r < R; r += 2 * WARPS) {
     float va[12], vb[12];
@@ -1013,7 +1013,7 @@ lnNormHeads8_384K(const float* __restrict__ x, const float* __restrict__ scale, 
         uint2 o4;
         o4.x = packH2(y0, y1); o4.y = packH2(y2, y3);
         *reinterpret_cast<uint2*>(Xs + swX(r, ch)) = o4;
-        if (live) *reinterpret_cast<uint32_t*>(norm8 + wrow * C + ch) = f4ToE4m3(y0 * XN_SCALE, y1 * XN_SCALE, y2 * XN_SCALE, y3 * XN_SCALE);
+        if (live && norm8) *reinterpret_cast<uint32_t*>(norm8 + wrow * C + ch) = f4ToE4m3(y0 * XN_SCALE, y1 * XN_SCALE, y2 * XN_SCALE, y3 * XN_SCALE);
       }
     }
   }
@@ -1279,7 +1279,7 @@ void launchTriOut8_384(bool pairBf16, bool prodBf16, bool t2e4m3,
 void launchTriOutH16_384(bool pairBf16, bool prodBf16,
                          const void* prod, const float* cnScale, const float* cnOffset,
                          const half* Wp, const half* t2, float* pair,
-                         int n, int np, cudaStream_t stream) {
+                         int n, int np, cudaStream_t stream, float eps) {
   unsigned nb = (unsigned)(((size_t)np * np + 63) / 64);
   auto go = [&](auto tpTag, auto ptTag) {
     using TP = typename decltype(tpTag)::type;
@@ -1287,7 +1287,7 @@ void launchTriOutH16_384(bool pairBf16, bool prodBf16,
     static thread_local bool done = false;
     smemOnce(triOutH16_384K<TP, PT>, done, TRIOUT_SMEM);
     triOutH16_384K<TP, PT><<<nb, 128, TRIOUT_SMEM, stream>>>(
-      (const TP*)prod, cnScale, cnOffset, Wp, t2, pair, n, np);
+      (const TP*)prod, cnScale, cnOffset, Wp, t2, pair, n, np, eps);
   };
   struct BF { using type = __nv_bfloat16; }; struct HF { using type = half; }; struct FL { using type = float; };
   if (pairBf16) { if (prodBf16) go(BF{}, BF{}); else go(HF{}, BF{}); }
